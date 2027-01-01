@@ -34,11 +34,12 @@ const UPDATE_BRANCH: &str = "dev";
 // replace the page with) the 404 handler.
 const UPDATE_START_SUBPATH: &str = "__odysseus-update/start";
 const UPDATE_RESTART_SUBPATH: &str = "__odysseus-update/restart";
-// Any link in the live app can point at the two paths above, so each one only
-// works once its prompt has been shown.
+const RETRY_SUBPATH: &str = "__odysseus-retry";
+// Any link or preview in the live app can point at the paths above, so each one
+// only works once its button has been shown.
 static UPDATE_OFFERED: AtomicBool = AtomicBool::new(false);
 static RESTART_OFFERED: AtomicBool = AtomicBool::new(false);
-const RETRY_SUBPATH: &str = "__odysseus-retry";
+static RETRY_OFFERED: AtomicBool = AtomicBool::new(false);
 // Give the freshly-loaded app a moment to finish initializing before
 // overlaying the update prompt on top of it.
 const UPDATE_CHECK_DELAY: Duration = Duration::from_secs(3);
@@ -233,8 +234,10 @@ pub fn run(is_installed: bool, is_native: bool) {
                         return false;
                     }
                     if is_internal_url(url) && path == RETRY_SUBPATH {
-                        let handle = nav_app_handle.clone();
-                        thread::spawn(move || restart_backend(handle, is_native));
+                        if RETRY_OFFERED.swap(false, Ordering::SeqCst) {
+                            let handle = nav_app_handle.clone();
+                            thread::spawn(move || restart_backend(handle, is_native));
+                        }
                         return false;
                     }
                     if is_internal_url(url) {
@@ -328,6 +331,7 @@ fn start_and_monitor_backend(app_handle: tauri::AppHandle, is_native: bool) {
 
 fn show_startup_error(app_handle: &tauri::AppHandle, reason: &str) {
     println!("Could not start Odysseus: {reason}");
+    RETRY_OFFERED.store(true, Ordering::SeqCst);
     if let Some(window) = app_handle.get_webview_window("main") {
         let mut url = status_url("error");
         url.query_pairs_mut().append_pair("reason", reason);
