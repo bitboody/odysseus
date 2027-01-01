@@ -118,6 +118,7 @@ fn spawn_launcher(target_dir: &Path) -> Result<Child, String> {
         // hidden window, which looks like the installer hung. Skip the prompt so
         // it falls back to an auto-generated password (printed to the console).
         .env("ODYSSEUS_SKIP_ADMIN_PROMPT", "1")
+        .env("ODYSSEUS_NO_OPEN", "1")
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()

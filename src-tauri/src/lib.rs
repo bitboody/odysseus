@@ -19,8 +19,8 @@ pub static PORT: LazyLock<String> = LazyLock::new(|| {
 });
 
 // Git remote/branch the desktop app is cloned and updated from.
-const GIT_REMOTE: &str = "origin";
-const UPDATE_BRANCH: &str = "tauri";
+const GIT_REMOTE: &str = "https://github.com/odysseus-dev/odysseus.git";
+const UPDATE_BRANCH: &str = "dev";
 // Sentinel paths (built into a platform-correct URL via status_url()) used to
 // signal update actions back from the live web app's page without needing a
 // Tauri IPC/invoke permission for its (non-app) origin. `on_navigation`
@@ -320,8 +320,7 @@ fn perform_update(app_handle: tauri::AppHandle, is_native: bool) {
     }
 
     update_progress(&app_handle, 35, "Applying the update…");
-    let remote_ref = format!("{GIT_REMOTE}/{UPDATE_BRANCH}");
-    if let Err(e) = run_system_command("git", &["-C", dir, "reset", "--hard", &remote_ref]) {
+    if let Err(e) = run_system_command("git", &["-C", dir, "reset", "--hard", "FETCH_HEAD"]) {
         return update_error(&app_handle, &format!("Could not apply the update: {e}"));
     }
 
@@ -474,12 +473,7 @@ pub mod commands {
             native::stop_odysseus_native();
         } else {
             let clone_result = Command::new("git")
-                .args([
-                    "clone",
-                    "https://github.com/bitboody/odysseus.git",
-                    "--branch",
-                    UPDATE_BRANCH,
-                ])
+                .args(["clone", GIT_REMOTE, "--branch", UPDATE_BRANCH])
                 .arg(&target_dir)
                 .output();
 
@@ -504,10 +498,20 @@ pub mod commands {
             }
         }
 
-        let env_example_path = target_dir.join(".env.example-desktop");
         let env_path = target_dir.join(".env");
         if !env_path.exists() {
-            match std::fs::copy(&env_example_path, &env_path) {
+            // AirPlay Receiver holds port 7000 on macOS, so use 7860 like start-macos.sh.
+            let port = if cfg!(target_os = "macos") {
+                7860
+            } else {
+                7000
+            };
+            let desktop_env =
+                format!("# Odysseus Desktop\nAUTH_ENABLED=false\nAPP_PORT={port}\n\n");
+
+            match std::fs::read_to_string(target_dir.join(".env.example"))
+                .and_then(|example| std::fs::write(&env_path, desktop_env + &example))
+            {
                 Ok(_) => println!("Successfully created .env file."),
                 Err(e) => {
                     return (
@@ -515,18 +519,6 @@ pub mod commands {
                         false,
                     )
                 }
-            }
-
-            // AirPlay Receiver holds port 7000 on macOS, so use 7860 like start-macos.sh.
-            #[cfg(target_os = "macos")]
-            if let Err(e) = std::fs::read_to_string(&env_path).and_then(|env| {
-                let env = env.replace("\nAPP_PORT=7000\n", "\nAPP_PORT=7860\n");
-                std::fs::write(&env_path, env)
-            }) {
-                return (
-                    format!("Could not set the macOS port in the Odysseus environment file: {e}"),
-                    false,
-                );
             }
         }
 
