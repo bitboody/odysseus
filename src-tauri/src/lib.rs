@@ -506,8 +506,7 @@ pub mod commands {
             } else {
                 7000
             };
-            let desktop_env =
-                format!("# Odysseus Desktop\nAUTH_ENABLED=false\nAPP_PORT={port}\n\n");
+            let desktop_env = format!("# Odysseus Desktop\nAPP_PORT={port}\n\n");
 
             match std::fs::read_to_string(target_dir.join(".env.example"))
                 .and_then(|example| std::fs::write(&env_path, desktop_env + &example))

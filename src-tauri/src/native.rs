@@ -199,6 +199,8 @@ fn spawn_launcher(target_dir: &Path) -> Result<Child, String> {
         let setup_status = Command::new(&venv_python)
             .current_dir(target_dir)
             .arg("setup.py")
+            // On loopback, setup.py leaves the first account to the app window.
+            .env("APP_BIND", "127.0.0.1")
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
