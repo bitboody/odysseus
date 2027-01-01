@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,6 +32,10 @@ const UPDATE_BRANCH: &str = "dev";
 // replace the page with) the 404 handler.
 const UPDATE_START_SUBPATH: &str = "__odysseus-update/start";
 const UPDATE_RESTART_SUBPATH: &str = "__odysseus-update/restart";
+// Any link in the live app can point at the two paths above, so each one only
+// works once its prompt has been shown.
+static UPDATE_OFFERED: AtomicBool = AtomicBool::new(false);
+static RESTART_OFFERED: AtomicBool = AtomicBool::new(false);
 const RETRY_SUBPATH: &str = "__odysseus-retry";
 // Give the freshly-loaded app a moment to finish initializing before
 // overlaying the update prompt on top of it.
@@ -127,13 +132,17 @@ pub fn run(is_installed: bool, is_native: bool) {
                 .on_navigation(move |url| {
                     let path = url.path().trim_start_matches('/');
                     if is_internal_url(url) && path == UPDATE_START_SUBPATH {
-                        let handle = nav_app_handle.clone();
-                        thread::spawn(move || perform_update(handle, is_native));
+                        if UPDATE_OFFERED.swap(false, Ordering::SeqCst) {
+                            let handle = nav_app_handle.clone();
+                            thread::spawn(move || perform_update(handle, is_native));
+                        }
                         return false;
                     }
                     if is_internal_url(url) && path == UPDATE_RESTART_SUBPATH {
-                        let handle = nav_app_handle.clone();
-                        thread::spawn(move || restart_backend(handle, is_native));
+                        if RESTART_OFFERED.swap(false, Ordering::SeqCst) {
+                            let handle = nav_app_handle.clone();
+                            thread::spawn(move || restart_backend(handle, is_native));
+                        }
                         return false;
                     }
                     if is_internal_url(url) && path == RETRY_SUBPATH {
@@ -256,7 +265,8 @@ pub(crate) fn backend_is_healthy() -> bool {
 fn check_for_update(app_handle: tauri::AppHandle) {
     let target_dir = get_odysseus_dir();
 
-    let Some(local_commit) = get_repo_commit(&target_dir) else {
+    // Unlike the checkout, config.json only changes once an update is complete.
+    let Some(local_commit) = get_installed_commit().or_else(|| get_repo_commit(&target_dir)) else {
         println!("Could not determine the installed commit; skipping update check.");
         return;
     };
@@ -277,6 +287,7 @@ fn check_for_update(app_handle: tauri::AppHandle) {
     );
 
     thread::sleep(UPDATE_CHECK_DELAY);
+    UPDATE_OFFERED.store(true, Ordering::SeqCst);
     eval_update_script(
         &app_handle,
         &format!(
@@ -304,6 +315,7 @@ fn perform_update(app_handle: tauri::AppHandle, is_native: bool) {
         return update_error(&app_handle, &format!("Could not fetch the update: {e}"));
     }
 
+    let previous_commit = get_repo_commit(&target_dir);
     update_progress(&app_handle, 35, "Applying the update…");
     if let Err(e) = run_system_command("git", &["-C", dir, "reset", "--hard", "FETCH_HEAD"]) {
         return update_error(&app_handle, &format!("Could not apply the update: {e}"));
@@ -322,6 +334,9 @@ fn perform_update(app_handle: tauri::AppHandle, is_native: bool) {
             "Rebuilding containers (this can take a while)…",
         );
         if let Err(e) = build_and_start_containers(&target_dir) {
+            if let Some(commit) = previous_commit {
+                let _ = run_system_command("git", &["-C", dir, "reset", "--hard", &commit]);
+            }
             return update_error(&app_handle, &e);
         }
     }
@@ -332,6 +347,7 @@ fn perform_update(app_handle: tauri::AppHandle, is_native: bool) {
         return update_error(&app_handle, &e);
     }
 
+    RESTART_OFFERED.store(true, Ordering::SeqCst);
     eval_update_script(&app_handle, "window.__odysseusUpdate.showRestartPrompt();");
 }
 
@@ -725,6 +741,12 @@ fn get_repo_commit(repo_dir: &std::path::Path) -> Option<String> {
     run_system_command("git", &["-C", dir, "rev-parse", "HEAD"])
         .ok()
         .map(|output| output.trim().to_string())
+}
+
+fn get_installed_commit() -> Option<String> {
+    let config = std::fs::read_to_string(get_config_dir().join("config.json")).ok()?;
+    let config: serde_json::Value = serde_json::from_str(&config).ok()?;
+    config["commit"].as_str().map(str::to_string)
 }
 
 // The tip of the remote branch, without touching the local clone's refs or
