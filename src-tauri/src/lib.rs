@@ -404,8 +404,6 @@ fn eval_update_script(app_handle: &tauri::AppHandle, call: &str) {
 }
 
 pub mod commands {
-    use tauri::utils::config;
-
     use super::*;
 
     #[tauri::command]
