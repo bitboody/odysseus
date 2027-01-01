@@ -61,7 +61,8 @@ fn status_url(page: &str) -> Url {
 // instead of navigating inside (or popping a new copy of) the app webview.
 fn is_internal_url(url: &Url) -> bool {
     match url.scheme() {
-        "odysseus" | "tauri" => true,
+        // Embedded previews (HTML, charts, emails) go through on_navigation too.
+        "odysseus" | "tauri" | "about" | "blob" => true,
         "http" => matches!(
             url.host_str(),
             Some(host) if host == "localhost" || host == "127.0.0.1" || host.ends_with(".localhost")
