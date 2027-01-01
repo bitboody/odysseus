@@ -154,7 +154,9 @@ fn save_download(
         DownloadEvent::Finished { url, success, .. } => {
             let file = LAST_FILE.lock().unwrap().take();
             if let (true, Some(file)) = (success, file) {
-                let _ = tauri_plugin_opener::reveal_item_in_dir(file);
+                if let Err(error) = tauri_plugin_opener::reveal_item_in_dir(file) {
+                    println!("Failed to show the downloaded file: {error}");
+                }
             }
             if opened_for == Some(&url) {
                 let _ = webview.window().close();
