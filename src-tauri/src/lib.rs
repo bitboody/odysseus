@@ -4,10 +4,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use tauri::webview::{DownloadEvent, NewWindowFeatures, NewWindowResponse};
 use tauri::{Manager, Url};
 
 mod native;
@@ -79,6 +80,90 @@ fn open_in_system_browser(url: &Url) {
     }
 }
 
+// Tauri refuses a new window without an address, and Odysseus opens its previews that way.
+const OPEN_BLANK_WINDOWS_JS: &str = "{ const open = window.open; \
+    window.open = (url, ...rest) => open.call(window, url || 'about:blank', ...rest); }";
+
+fn with_windows_and_downloads<'a>(
+    app_handle: &tauri::AppHandle,
+    builder: tauri::WebviewWindowBuilder<'a, tauri::Wry, tauri::AppHandle>,
+    opened_for: Option<Url>,
+) -> tauri::WebviewWindowBuilder<'a, tauri::Wry, tauri::AppHandle> {
+    let app_handle = app_handle.clone();
+    builder
+        .initialization_script(OPEN_BLANK_WINDOWS_JS)
+        .on_new_window(move |url, features| {
+            if is_internal_url(&url) {
+                open_app_window(&app_handle, url, features)
+            } else {
+                open_in_system_browser(&url);
+                NewWindowResponse::Deny
+            }
+        })
+        .on_download(move |webview, event| save_download(webview, event, opened_for.as_ref()))
+}
+
+// The system browser is not signed in, so Odysseus's own pages open in the app.
+fn open_app_window(
+    app_handle: &tauri::AppHandle,
+    url: Url,
+    features: NewWindowFeatures,
+) -> NewWindowResponse<tauri::Wry> {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let label = format!("page-{}", COUNT.fetch_add(1, Ordering::Relaxed));
+    let blank = tauri::WebviewUrl::External("about:blank".parse().expect("about:blank is valid"));
+
+    let builder = tauri::WebviewWindowBuilder::new(app_handle, label, blank)
+        .title("Odysseus")
+        .inner_size(1000.0, 800.0)
+        .window_features(features)
+        .on_document_title_changed(|window, title| {
+            let _ = window.set_title(&title);
+        })
+        .on_navigation(|url| {
+            let internal = is_internal_url(url);
+            if !internal {
+                open_in_system_browser(url);
+            }
+            internal
+        });
+
+    match with_windows_and_downloads(app_handle, builder, Some(url)).build() {
+        Ok(window) => NewWindowResponse::Create { window },
+        Err(error) => {
+            println!("Failed to open a window: {error}");
+            NewWindowResponse::Deny
+        }
+    }
+}
+
+// Without a download handler, macOS and Linux drop the file silently.
+fn save_download(
+    webview: tauri::Webview,
+    event: DownloadEvent<'_>,
+    opened_for: Option<&Url>,
+) -> bool {
+    // macOS does not say where the file went once it is finished.
+    static LAST_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    match event {
+        DownloadEvent::Requested { destination, .. } => {
+            *LAST_FILE.lock().unwrap() = Some(destination.clone());
+        }
+        DownloadEvent::Finished { url, success, .. } => {
+            let file = LAST_FILE.lock().unwrap().take();
+            if let (true, Some(file)) = (success, file) {
+                let _ = tauri_plugin_opener::reveal_item_in_dir(file);
+            }
+            if opened_for == Some(&url) {
+                let _ = webview.window().close();
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(is_installed: bool, is_native: bool) {
     tauri::Builder::default()
@@ -126,7 +211,7 @@ pub fn run(is_installed: bool, is_native: bool) {
         .setup(move |app| {
             let app_handle = app.handle().clone();
             let nav_app_handle = app_handle.clone();
-            let window = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+            let builder = tauri::WebviewWindowBuilder::new(&app_handle, "main", tauri::WebviewUrl::App("index.html".into()))
                 .title("Odysseus")
                 .inner_size(1280.0, 800.0)
                 .decorations(true)
@@ -158,12 +243,8 @@ pub fn run(is_installed: bool, is_native: bool) {
                         open_in_system_browser(url);
                         false
                     }
-                })
-                .on_new_window(|url, _features| {
-                    open_in_system_browser(&url);
-                    tauri::webview::NewWindowResponse::Deny
-                })
-                .build()?;
+                });
+            let window = with_windows_and_downloads(&app_handle, builder, None).build()?;
 
             let initial_page = if is_installed { "loading" } else { "installer" };
             let _ = window.navigate(status_url(initial_page));
@@ -178,7 +259,7 @@ pub fn run(is_installed: bool, is_native: bool) {
             Ok(())
         })
         .on_window_event(move |window, event| match event {
-            tauri::WindowEvent::CloseRequested { api: _, .. } => {
+            tauri::WindowEvent::CloseRequested { api: _, .. } if window.label() == "main" => {
                 println!(
                     "User clicked X on window: {}. Shutting down...",
                     window.label()
@@ -189,6 +270,7 @@ pub fn run(is_installed: bool, is_native: bool) {
                     close_odysseus();
                 }
                 println!("Teardown complete. Goodbye!");
+                window.app_handle().exit(0);
             }
             _ => {}
         })
