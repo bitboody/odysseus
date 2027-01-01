@@ -31,6 +31,7 @@ const UPDATE_BRANCH: &str = "dev";
 // replace the page with) the 404 handler.
 const UPDATE_START_SUBPATH: &str = "__odysseus-update/start";
 const UPDATE_RESTART_SUBPATH: &str = "__odysseus-update/restart";
+const RETRY_SUBPATH: &str = "__odysseus-retry";
 // Give the freshly-loaded app a moment to finish initializing before
 // overlaying the update prompt on top of it.
 const UPDATE_CHECK_DELAY: Duration = Duration::from_secs(3);
@@ -132,7 +133,12 @@ pub fn run(is_installed: bool, is_native: bool) {
                     }
                     if is_internal_url(url) && path == UPDATE_RESTART_SUBPATH {
                         let handle = nav_app_handle.clone();
-                        thread::spawn(move || restart_after_update(handle, is_native));
+                        thread::spawn(move || restart_backend(handle, is_native));
+                        return false;
+                    }
+                    if is_internal_url(url) && path == RETRY_SUBPATH {
+                        let handle = nav_app_handle.clone();
+                        thread::spawn(move || restart_backend(handle, is_native));
                         return false;
                     }
                     if is_internal_url(url) {
@@ -201,11 +207,7 @@ fn start_and_monitor_backend(app_handle: tauri::AppHandle, is_native: bool) {
     };
 
     if let Err(error) = start_result {
-        println!("Could not start Odysseus: {error}");
-        if let Some(window) = app_handle.get_webview_window("main") {
-            let _ = window.navigate(status_url("error"));
-        }
-        return;
+        return show_startup_error(&app_handle, &error);
     }
 
     println!("Waiting for Odysseus to answer on port {}...", *PORT);
@@ -213,14 +215,7 @@ fn start_and_monitor_backend(app_handle: tauri::AppHandle, is_native: bool) {
 
     while !backend_is_healthy() {
         if Instant::now() >= deadline {
-            println!(
-                "Odysseus did not become responsive within {:?}.",
-                BACKEND_STARTUP_TIMEOUT
-            );
-            if let Some(window) = app_handle.get_webview_window("main") {
-                let _ = window.navigate(status_url("error"));
-            }
-            return;
+            return show_startup_error(&app_handle, "Odysseus took too long to start.");
         }
         thread::sleep(Duration::from_millis(1000));
     }
@@ -231,6 +226,15 @@ fn start_and_monitor_backend(app_handle: tauri::AppHandle, is_native: bool) {
     }
 
     check_for_update(app_handle);
+}
+
+fn show_startup_error(app_handle: &tauri::AppHandle, reason: &str) {
+    println!("Could not start Odysseus: {reason}");
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let mut url = status_url("error");
+        url.query_pairs_mut().append_pair("reason", reason);
+        let _ = window.navigate(url);
+    }
 }
 
 pub(crate) fn backend_is_healthy() -> bool {
@@ -331,14 +335,14 @@ fn perform_update(app_handle: tauri::AppHandle, is_native: bool) {
     eval_update_script(&app_handle, "window.__odysseusUpdate.showRestartPrompt();");
 }
 
-// Restarts the backend so the update just applied by perform_update takes
-// effect. Triggered by the "Restart now" button via UPDATE_RESTART_SUBPATH.
-fn restart_after_update(app_handle: tauri::AppHandle, is_native: bool) {
+// Restarts the backend after an update or a failed start. Triggered by the
+// "Restart now" and "Retry" buttons via their sentinel paths.
+fn restart_backend(app_handle: tauri::AppHandle, is_native: bool) {
     if let Some(window) = app_handle.get_webview_window("main") {
         let _ = window.navigate(status_url("loading"));
     }
 
-    println!("Restarting Odysseus to apply the update...");
+    println!("Restarting Odysseus...");
     if is_native {
         native::stop_odysseus_native();
     } else {
@@ -642,10 +646,12 @@ fn run_odysseus() -> Result<(), String> {
     match result {
         Ok(out) if out.status.success() => println!("Odysseus started successfully."),
         Ok(out) => {
-            return Err(format!(
-                "Failed to start Odysseus: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            println!("Failed to start Odysseus: {}", stderr.trim());
+            return Err(explain_failure(stderr.lines()).unwrap_or_else(|| {
+                "Docker could not start Odysseus. Check that Docker is running, then try again."
+                    .to_string()
+            }));
         }
         Err(e) => return Err(format!("Failed to execute docker command: {e}")),
     }
@@ -801,8 +807,9 @@ const NETWORK_ERRORS: [&str; 10] = [
     "tls handshake timeout",
 ];
 
-const NETWORK_PROBLEM: &str = "Odysseus could not download the files it needs. Check your internet connection (and pause any VPN or ad blocker), then click Install again.";
-const DISK_FULL: &str = "There is not enough free disk space to install Odysseus. Free up some space, then click Install again.";
+const NETWORK_PROBLEM: &str = "Odysseus could not download the files it needs. Check your internet connection (and pause any VPN or ad blocker), then try again.";
+const DISK_FULL: &str =
+    "There is not enough free disk space for Odysseus. Free up some space, then try again.";
 
 pub(crate) fn explain_failure<'a>(
     lines: impl DoubleEndedIterator<Item = &'a str>,

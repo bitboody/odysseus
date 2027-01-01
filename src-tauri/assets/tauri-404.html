@@ -16,16 +16,28 @@
         or it was not installed correctly.
       </p>
 
-      <div class="hint-box">
+      <div class="hint-box" id="reason">
         <strong>Possible causes:</strong> the backend service is stopped, the install did not finish,
         or the app is trying to reach the wrong local endpoint.
       </div>
 
       <div class="actions">
-        <button class="primary-action" type="button">Retry</button>
-        <button type="button">Check setup</button>
+        <button class="primary-action" id="retry-button" type="button">Retry</button>
+        <button id="setup-button" type="button">Run setup again</button>
       </div>
     </div>
   </div>
+
+  <script>
+    const reason = new URLSearchParams(location.search).get("reason");
+    if (reason) document.getElementById("reason").textContent = reason;
+
+    document.getElementById("retry-button").addEventListener("click", () => {
+      location.href = "/__odysseus-retry";
+    });
+    document.getElementById("setup-button").addEventListener("click", () => {
+      location.href = "/installer";
+    });
+  </script>
 </body>
 </html>
