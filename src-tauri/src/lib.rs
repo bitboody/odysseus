@@ -191,7 +191,12 @@ pub fn run(is_installed: bool, is_native: bool) {
             }
             _ => {}
         })
-        .plugin(tauri_plugin_opener::init())
+        // Its click handler has no IPC permission in the live app and would swallow every link.
+        .plugin(
+            tauri_plugin_opener::Builder::default()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![commands::installation_script])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
