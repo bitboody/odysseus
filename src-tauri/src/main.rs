@@ -31,10 +31,12 @@ fn check_installation_state(os: &str) -> (bool, bool) {
         return (false, false);
     };
 
-    let config_path = PathBuf::from(home)
-        .join("Documents")
-        .join("Odysseus Desktop")
-        .join("config.json");
+    let documents = PathBuf::from(home).join("Documents");
+    if !documents.join("Odysseus").is_dir() {
+        return (false, false);
+    }
+
+    let config_path = documents.join("Odysseus Desktop").join("config.json");
 
     let Ok(config_file) = fs::File::open(&config_path) else {
         return (false, false);

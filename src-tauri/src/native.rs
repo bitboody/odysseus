@@ -13,7 +13,8 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use crate::{
-    explain_failure, forward_lines, get_odysseus_dir, run_system_command, OutputTail, PORT,
+    backend_is_healthy, explain_failure, forward_lines, get_odysseus_dir, run_system_command,
+    OutputTail, PORT,
 };
 
 // Handle to the natively-spawned server process, so window close can stop it directly.
@@ -102,6 +103,8 @@ fn spawn_launcher(target_dir: &Path) -> Result<Child, String> {
     Command::new("powershell")
         .current_dir(target_dir)
         .args([
+            // A failed setup must exit, not wait for Enter in a console nobody sees.
+            "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
             "-File",
@@ -118,6 +121,7 @@ fn spawn_launcher(target_dir: &Path) -> Result<Child, String> {
         // hidden window, which looks like the installer hung. Skip the prompt so
         // it falls back to an auto-generated password (printed to the console).
         .env("ODYSSEUS_SKIP_ADMIN_PROMPT", "1")
+        .env("ODYSSEUS_NO_OPEN", "1")
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()
@@ -195,6 +199,8 @@ fn spawn_launcher(target_dir: &Path) -> Result<Child, String> {
         let setup_status = Command::new(&venv_python)
             .current_dir(target_dir)
             .arg("setup.py")
+            // On loopback, setup.py leaves the first account to the app window.
+            .env("APP_BIND", "127.0.0.1")
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
@@ -231,9 +237,15 @@ pub fn run_odysseus_native() -> Result<(), String> {
         .parse()
         .map_err(|e| format!("Invalid backend address: {e}"))?;
 
-    if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+    if backend_is_healthy() {
         println!("Odysseus is already running natively.");
         return Ok(());
+    }
+    if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+        return Err(format!(
+            "Another program is already using port {}. Quit it, then try again.",
+            *PORT
+        ));
     }
 
     let target_dir = get_odysseus_dir();
@@ -249,15 +261,17 @@ pub fn run_odysseus_native() -> Result<(), String> {
 
     // Actively wait for the server to spin up (handling first-run pip installs)
     println!("Waiting for Odysseus server to start up (this may take a minute on first run)...");
-    #[cfg(target_os = "macos")]
-    let mut start_time = std::time::Instant::now();
-    #[cfg(not(target_os = "macos"))]
     let start_time = std::time::Instant::now();
-    let timeout = crate::BACKEND_STARTUP_TIMEOUT;
+    // The launchers write this after their pip install; Linux installs before this wait.
+    let installed = target_dir.join("venv").join(".requirements_hash").exists();
+    let timeout = if installed || cfg!(target_os = "linux") {
+        crate::BACKEND_STARTUP_TIMEOUT
+    } else {
+        crate::FIRST_INSTALL_TIMEOUT
+    };
 
     loop {
-        // Try connecting to the local port every 1 second
-        if TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok() {
+        if backend_is_healthy() {
             println!("Odysseus server is up and responding!");
             break;
         }
@@ -275,12 +289,6 @@ pub fn run_odysseus_native() -> Result<(), String> {
                 }
                 Ok(None) => {} // Process is still alive, keep waiting for uvicorn
             }
-        }
-
-        // start-macos.sh writes this after its brew and pip install; Linux installs before this wait.
-        #[cfg(target_os = "macos")]
-        if !target_dir.join("venv").join(".requirements_hash").exists() {
-            start_time = std::time::Instant::now();
         }
 
         if start_time.elapsed() > timeout {

@@ -4,23 +4,29 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use tauri::webview::{DownloadEvent, NewWindowFeatures, NewWindowResponse};
 use tauri::{Manager, Url};
 
 mod native;
 mod platform;
 
 const BACKEND_STARTUP_TIMEOUT: Duration = Duration::from_secs(600);
+const FIRST_INSTALL_TIMEOUT: Duration = Duration::from_secs(1800);
 pub static PORT: LazyLock<String> = LazyLock::new(|| {
     dotenv::from_path(get_odysseus_dir().join(".env")).ok();
-    env::var("APP_PORT").unwrap_or_else(|_| "7000".to_string())
+    env::var("APP_PORT")
+        .ok()
+        .filter(|port| port.parse::<u16>().is_ok())
+        .unwrap_or_else(|| "7000".to_string())
 });
 
 // Git remote/branch the desktop app is cloned and updated from.
-const GIT_REMOTE: &str = "origin";
-const UPDATE_BRANCH: &str = "tauri";
+const GIT_REMOTE: &str = "https://github.com/odysseus-dev/odysseus.git";
+const UPDATE_BRANCH: &str = "dev";
 // Sentinel paths (built into a platform-correct URL via status_url()) used to
 // signal update actions back from the live web app's page without needing a
 // Tauri IPC/invoke permission for its (non-app) origin. `on_navigation`
@@ -28,6 +34,12 @@ const UPDATE_BRANCH: &str = "tauri";
 // replace the page with) the 404 handler.
 const UPDATE_START_SUBPATH: &str = "__odysseus-update/start";
 const UPDATE_RESTART_SUBPATH: &str = "__odysseus-update/restart";
+const RETRY_SUBPATH: &str = "__odysseus-retry";
+// Any link or preview in the live app can point at the paths above, so each one
+// only works once its button has been shown.
+static UPDATE_OFFERED: AtomicBool = AtomicBool::new(false);
+static RESTART_OFFERED: AtomicBool = AtomicBool::new(false);
+static RETRY_OFFERED: AtomicBool = AtomicBool::new(false);
 // Give the freshly-loaded app a moment to finish initializing before
 // overlaying the update prompt on top of it.
 const UPDATE_CHECK_DELAY: Duration = Duration::from_secs(3);
@@ -51,7 +63,8 @@ fn status_url(page: &str) -> Url {
 // instead of navigating inside (or popping a new copy of) the app webview.
 fn is_internal_url(url: &Url) -> bool {
     match url.scheme() {
-        "odysseus" | "tauri" => true,
+        // Embedded previews (HTML, charts, emails) go through on_navigation too.
+        "odysseus" | "tauri" | "about" | "blob" => true,
         "http" => matches!(
             url.host_str(),
             Some(host) if host == "localhost" || host == "127.0.0.1" || host.ends_with(".localhost")
@@ -66,6 +79,92 @@ fn open_in_system_browser(url: &Url) {
             println!("Failed to open external link {url}: {error}");
         }
     }
+}
+
+// Tauri refuses a new window without an address, and Odysseus opens its previews that way.
+const OPEN_BLANK_WINDOWS_JS: &str = "{ const open = window.open; \
+    window.open = (url, ...rest) => open.call(window, url || 'about:blank', ...rest); }";
+
+fn with_windows_and_downloads<'a>(
+    app_handle: &tauri::AppHandle,
+    builder: tauri::WebviewWindowBuilder<'a, tauri::Wry, tauri::AppHandle>,
+    opened_for: Option<Url>,
+) -> tauri::WebviewWindowBuilder<'a, tauri::Wry, tauri::AppHandle> {
+    let app_handle = app_handle.clone();
+    builder
+        .initialization_script(OPEN_BLANK_WINDOWS_JS)
+        .on_new_window(move |url, features| {
+            if is_internal_url(&url) {
+                open_app_window(&app_handle, url, features)
+            } else {
+                open_in_system_browser(&url);
+                NewWindowResponse::Deny
+            }
+        })
+        .on_download(move |webview, event| save_download(webview, event, opened_for.as_ref()))
+}
+
+// The system browser is not signed in, so Odysseus's own pages open in the app.
+fn open_app_window(
+    app_handle: &tauri::AppHandle,
+    url: Url,
+    features: NewWindowFeatures,
+) -> NewWindowResponse<tauri::Wry> {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let label = format!("page-{}", COUNT.fetch_add(1, Ordering::Relaxed));
+    let blank = tauri::WebviewUrl::External("about:blank".parse().expect("about:blank is valid"));
+
+    let builder = tauri::WebviewWindowBuilder::new(app_handle, label, blank)
+        .title("Odysseus")
+        .inner_size(1000.0, 800.0)
+        .window_features(features)
+        .on_document_title_changed(|window, title| {
+            let _ = window.set_title(&title);
+        })
+        .on_navigation(|url| {
+            let internal = is_internal_url(url);
+            if !internal {
+                open_in_system_browser(url);
+            }
+            internal
+        });
+
+    match with_windows_and_downloads(app_handle, builder, Some(url)).build() {
+        Ok(window) => NewWindowResponse::Create { window },
+        Err(error) => {
+            println!("Failed to open a window: {error}");
+            NewWindowResponse::Deny
+        }
+    }
+}
+
+// Without a download handler, macOS and Linux drop the file silently.
+fn save_download(
+    webview: tauri::Webview,
+    event: DownloadEvent<'_>,
+    opened_for: Option<&Url>,
+) -> bool {
+    // macOS does not say where the file went once it is finished.
+    static LAST_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    match event {
+        DownloadEvent::Requested { destination, .. } => {
+            *LAST_FILE.lock().unwrap() = Some(destination.clone());
+        }
+        DownloadEvent::Finished { url, success, .. } => {
+            let file = LAST_FILE.lock().unwrap().take();
+            if let (true, Some(file)) = (success, file) {
+                if let Err(error) = tauri_plugin_opener::reveal_item_in_dir(file) {
+                    println!("Failed to show the downloaded file: {error}");
+                }
+            }
+            if opened_for == Some(&url) {
+                let _ = webview.window().close();
+            }
+        }
+        _ => {}
+    }
+    true
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -115,7 +214,7 @@ pub fn run(is_installed: bool, is_native: bool) {
         .setup(move |app| {
             let app_handle = app.handle().clone();
             let nav_app_handle = app_handle.clone();
-            let window = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+            let builder = tauri::WebviewWindowBuilder::new(&app_handle, "main", tauri::WebviewUrl::App("index.html".into()))
                 .title("Odysseus")
                 .inner_size(1280.0, 800.0)
                 .decorations(true)
@@ -123,13 +222,24 @@ pub fn run(is_installed: bool, is_native: bool) {
                 .on_navigation(move |url| {
                     let path = url.path().trim_start_matches('/');
                     if is_internal_url(url) && path == UPDATE_START_SUBPATH {
-                        let handle = nav_app_handle.clone();
-                        thread::spawn(move || perform_update(handle, is_native));
+                        if UPDATE_OFFERED.swap(false, Ordering::SeqCst) {
+                            let handle = nav_app_handle.clone();
+                            thread::spawn(move || perform_update(handle, is_native));
+                        }
                         return false;
                     }
                     if is_internal_url(url) && path == UPDATE_RESTART_SUBPATH {
-                        let handle = nav_app_handle.clone();
-                        thread::spawn(move || restart_after_update(handle, is_native));
+                        if RESTART_OFFERED.swap(false, Ordering::SeqCst) {
+                            let handle = nav_app_handle.clone();
+                            thread::spawn(move || restart_backend(handle, is_native));
+                        }
+                        return false;
+                    }
+                    if is_internal_url(url) && path == RETRY_SUBPATH {
+                        if RETRY_OFFERED.swap(false, Ordering::SeqCst) {
+                            let handle = nav_app_handle.clone();
+                            thread::spawn(move || restart_backend(handle, is_native));
+                        }
                         return false;
                     }
                     if is_internal_url(url) {
@@ -138,12 +248,8 @@ pub fn run(is_installed: bool, is_native: bool) {
                         open_in_system_browser(url);
                         false
                     }
-                })
-                .on_new_window(|url, _features| {
-                    open_in_system_browser(&url);
-                    tauri::webview::NewWindowResponse::Deny
-                })
-                .build()?;
+                });
+            let window = with_windows_and_downloads(&app_handle, builder, None).build()?;
 
             let initial_page = if is_installed { "loading" } else { "installer" };
             let _ = window.navigate(status_url(initial_page));
@@ -158,7 +264,7 @@ pub fn run(is_installed: bool, is_native: bool) {
             Ok(())
         })
         .on_window_event(move |window, event| match event {
-            tauri::WindowEvent::CloseRequested { api: _, .. } => {
+            tauri::WindowEvent::CloseRequested { api: _, .. } if window.label() == "main" => {
                 println!(
                     "User clicked X on window: {}. Shutting down...",
                     window.label()
@@ -169,10 +275,16 @@ pub fn run(is_installed: bool, is_native: bool) {
                     close_odysseus();
                 }
                 println!("Teardown complete. Goodbye!");
+                window.app_handle().exit(0);
             }
             _ => {}
         })
-        .plugin(tauri_plugin_opener::init())
+        // Its click handler has no IPC permission in the live app and would swallow every link.
+        .plugin(
+            tauri_plugin_opener::Builder::default()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![commands::installation_script])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
@@ -198,72 +310,49 @@ fn start_and_monitor_backend(app_handle: tauri::AppHandle, is_native: bool) {
     };
 
     if let Err(error) = start_result {
-        println!("Could not start Odysseus: {error}");
-        if let Some(window) = app_handle.get_webview_window("main") {
-            let _ = window.navigate(status_url("error"));
-        }
-        return;
+        return show_startup_error(&app_handle, &error);
     }
 
-    println!("Polling for localhost:{} to serve HTTP 200...", *PORT);
-    let addr: SocketAddr = format!("127.0.0.1:{}", *PORT).parse().unwrap();
+    println!("Waiting for Odysseus to answer on port {}...", *PORT);
     let deadline = Instant::now() + BACKEND_STARTUP_TIMEOUT;
-    let mut backend_ready = false;
 
-    while Instant::now() < deadline {
-        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-
-            let request = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-
-            if stream.write_all(request.as_bytes()).is_ok() {
-                let mut buffer = [0; 1024];
-
-                if let Ok(bytes_read) = stream.read(&mut buffer) {
-                    let response = String::from_utf8_lossy(&buffer[..bytes_read]);
-
-                    let first_line = response.lines().next().unwrap_or("Empty Response");
-                    println!("Pinged localhost:{}. Server replied: {}", *PORT, first_line);
-
-                    if first_line.starts_with("HTTP/1.1 20")
-                        || first_line.starts_with("HTTP/1.0 20")
-                        || first_line.starts_with("HTTP/1.1 30")
-                        || first_line.starts_with("HTTP/1.0 30")
-                    {
-                        println!("Server is fully booted and responsive! Navigating to live app...");
-
-                        if let Some(window) = app_handle.get_webview_window("main") {
-                            let _ = window.navigate(
-                                Url::parse(&format!("http://localhost:{}", *PORT)).unwrap(),
-                            );
-                        }
-
-                        backend_ready = true;
-                        break;
-                    }
-                } else {
-                    println!("TCP connected, but timed out waiting for the HTTP response.");
-                }
-            }
-        } else {
-            println!("Waiting for port {} to open...", *PORT);
+    while !backend_is_healthy() {
+        if Instant::now() >= deadline {
+            return show_startup_error(&app_handle, "Odysseus took too long to start.");
         }
-
         thread::sleep(Duration::from_millis(1000));
     }
 
-    if !backend_ready {
-        println!(
-            "Odysseus did not become responsive within {:?}.",
-            BACKEND_STARTUP_TIMEOUT
-        );
-        if let Some(window) = app_handle.get_webview_window("main") {
-            let _ = window.navigate(status_url("error"));
-        }
-        return;
+    println!("Server is fully booted and responsive! Navigating to live app...");
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.navigate(Url::parse(&format!("http://localhost:{}", *PORT)).unwrap());
     }
 
     check_for_update(app_handle);
+}
+
+fn show_startup_error(app_handle: &tauri::AppHandle, reason: &str) {
+    println!("Could not start Odysseus: {reason}");
+    RETRY_OFFERED.store(true, Ordering::SeqCst);
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let mut url = status_url("error");
+        url.query_pairs_mut().append_pair("reason", reason);
+        let _ = window.navigate(url);
+    }
+}
+
+pub(crate) fn backend_is_healthy() -> bool {
+    let addr: SocketAddr = format!("127.0.0.1:{}", *PORT).parse().unwrap();
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+
+    let request = "GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let mut response = String::new();
+    stream.write_all(request.as_bytes()).is_ok()
+        && stream.take(65536).read_to_string(&mut response).is_ok()
+        && response.contains(r#""status":"healthy""#)
 }
 
 // Compares the installed commit against the tip of the remote branch and, if
@@ -271,7 +360,8 @@ fn start_and_monitor_backend(app_handle: tauri::AppHandle, is_native: bool) {
 fn check_for_update(app_handle: tauri::AppHandle) {
     let target_dir = get_odysseus_dir();
 
-    let Some(local_commit) = get_repo_commit(&target_dir) else {
+    // Unlike the checkout, config.json only changes once an update is complete.
+    let Some(local_commit) = get_installed_commit().or_else(|| get_repo_commit(&target_dir)) else {
         println!("Could not determine the installed commit; skipping update check.");
         return;
     };
@@ -292,6 +382,7 @@ fn check_for_update(app_handle: tauri::AppHandle) {
     );
 
     thread::sleep(UPDATE_CHECK_DELAY);
+    UPDATE_OFFERED.store(true, Ordering::SeqCst);
     eval_update_script(
         &app_handle,
         &format!(
@@ -319,9 +410,9 @@ fn perform_update(app_handle: tauri::AppHandle, is_native: bool) {
         return update_error(&app_handle, &format!("Could not fetch the update: {e}"));
     }
 
+    let previous_commit = get_repo_commit(&target_dir);
     update_progress(&app_handle, 35, "Applying the update…");
-    let remote_ref = format!("{GIT_REMOTE}/{UPDATE_BRANCH}");
-    if let Err(e) = run_system_command("git", &["-C", dir, "reset", "--hard", &remote_ref]) {
+    if let Err(e) = run_system_command("git", &["-C", dir, "reset", "--hard", "FETCH_HEAD"]) {
         return update_error(&app_handle, &format!("Could not apply the update: {e}"));
     }
 
@@ -338,6 +429,9 @@ fn perform_update(app_handle: tauri::AppHandle, is_native: bool) {
             "Rebuilding containers (this can take a while)…",
         );
         if let Err(e) = build_and_start_containers(&target_dir) {
+            if let Some(commit) = previous_commit {
+                let _ = run_system_command("git", &["-C", dir, "reset", "--hard", &commit]);
+            }
             return update_error(&app_handle, &e);
         }
     }
@@ -348,17 +442,18 @@ fn perform_update(app_handle: tauri::AppHandle, is_native: bool) {
         return update_error(&app_handle, &e);
     }
 
+    RESTART_OFFERED.store(true, Ordering::SeqCst);
     eval_update_script(&app_handle, "window.__odysseusUpdate.showRestartPrompt();");
 }
 
-// Restarts the backend so the update just applied by perform_update takes
-// effect. Triggered by the "Restart now" button via UPDATE_RESTART_SUBPATH.
-fn restart_after_update(app_handle: tauri::AppHandle, is_native: bool) {
+// Restarts the backend after an update or a failed start. Triggered by the
+// "Restart now" and "Retry" buttons via their sentinel paths.
+fn restart_backend(app_handle: tauri::AppHandle, is_native: bool) {
     if let Some(window) = app_handle.get_webview_window("main") {
         let _ = window.navigate(status_url("loading"));
     }
 
-    println!("Restarting Odysseus to apply the update...");
+    println!("Restarting Odysseus...");
     if is_native {
         native::stop_odysseus_native();
     } else {
@@ -403,8 +498,6 @@ fn eval_update_script(app_handle: &tauri::AppHandle, call: &str) {
 }
 
 pub mod commands {
-    use tauri::utils::config;
-
     use super::*;
 
     #[tauri::command]
@@ -474,12 +567,7 @@ pub mod commands {
             native::stop_odysseus_native();
         } else {
             let clone_result = Command::new("git")
-                .args([
-                    "clone",
-                    "https://github.com/bitboody/odysseus.git",
-                    "--branch",
-                    UPDATE_BRANCH,
-                ])
+                .args(["clone", GIT_REMOTE, "--branch", UPDATE_BRANCH])
                 .arg(&target_dir)
                 .output();
 
@@ -504,10 +592,19 @@ pub mod commands {
             }
         }
 
-        let env_example_path = target_dir.join(".env.example-desktop");
         let env_path = target_dir.join(".env");
         if !env_path.exists() {
-            match std::fs::copy(&env_example_path, &env_path) {
+            // AirPlay Receiver holds port 7000 on macOS, so use 7860 like start-macos.sh.
+            let port = if cfg!(target_os = "macos") {
+                7860
+            } else {
+                7000
+            };
+            let desktop_env = format!("# Odysseus Desktop\nAPP_PORT={port}\n\n");
+
+            match std::fs::read_to_string(target_dir.join(".env.example"))
+                .and_then(|example| std::fs::write(&env_path, desktop_env + &example))
+            {
                 Ok(_) => println!("Successfully created .env file."),
                 Err(e) => {
                     return (
@@ -515,18 +612,6 @@ pub mod commands {
                         false,
                     )
                 }
-            }
-
-            // AirPlay Receiver holds port 7000 on macOS, so use 7860 like start-macos.sh.
-            #[cfg(target_os = "macos")]
-            if let Err(e) = std::fs::read_to_string(&env_path).and_then(|env| {
-                let env = env.replace("\nAPP_PORT=7000\n", "\nAPP_PORT=7860\n");
-                std::fs::write(&env_path, env)
-            }) {
-                return (
-                    format!("Could not set the macOS port in the Odysseus environment file: {e}"),
-                    false,
-                );
             }
         }
 
@@ -589,7 +674,7 @@ fn build_and_start_containers(target_dir: &std::path::Path) -> Result<(), String
     println!("Starting Odysseus containers...");
     let up_status = Command::new("docker")
         .current_dir(target_dir)
-        .args(["compose", "up", "-d", "--build"])
+        .args(["compose", "up", "-d"])
         .stdout(docker_output())
         .stderr(docker_output())
         .spawn()
@@ -657,32 +742,26 @@ fn ensure_docker_is_running() -> Result<(), String> {
 fn run_odysseus() -> Result<(), String> {
     ensure_docker_is_running()?;
 
-    match run_system_command("docker", &["ps"]) {
-        Ok(output) => {
-            if output.contains("odysseus") {
-                println!("Odysseus is already running.");
-            } else {
-                println!("Starting Odysseus...");
-                let target_dir = get_odysseus_dir();
+    // Run it even if containers are up: chromadb or searxng can run without the app.
+    println!("Starting Odysseus...");
+    let target_dir = get_odysseus_dir();
 
-                let result = Command::new("docker")
-                    .current_dir(&target_dir)
-                    .args(["compose", "up", "-d"])
-                    .output();
+    let result = Command::new("docker")
+        .current_dir(&target_dir)
+        .args(["compose", "up", "-d"])
+        .output();
 
-                match result {
-                    Ok(out) if out.status.success() => println!("Odysseus started successfully."),
-                    Ok(out) => {
-                        return Err(format!(
-                            "Failed to start Odysseus: {}",
-                            String::from_utf8_lossy(&out.stderr).trim()
-                        ))
-                    }
-                    Err(e) => return Err(format!("Failed to execute docker command: {e}")),
-                }
-            }
+    match result {
+        Ok(out) if out.status.success() => println!("Odysseus started successfully."),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            println!("Failed to start Odysseus: {}", stderr.trim());
+            return Err(explain_failure(stderr.lines()).unwrap_or_else(|| {
+                "Docker could not start Odysseus. Check that Docker is running, then try again."
+                    .to_string()
+            }));
         }
-        Err(e) => return Err(format!("Could not inspect Docker containers: {e}")),
+        Err(e) => return Err(format!("Failed to execute docker command: {e}")),
     }
 
     Ok(())
@@ -754,6 +833,12 @@ fn get_repo_commit(repo_dir: &std::path::Path) -> Option<String> {
     run_system_command("git", &["-C", dir, "rev-parse", "HEAD"])
         .ok()
         .map(|output| output.trim().to_string())
+}
+
+fn get_installed_commit() -> Option<String> {
+    let config = std::fs::read_to_string(get_config_dir().join("config.json")).ok()?;
+    let config: serde_json::Value = serde_json::from_str(&config).ok()?;
+    config["commit"].as_str().map(str::to_string)
 }
 
 // The tip of the remote branch, without touching the local clone's refs or
@@ -836,8 +921,9 @@ const NETWORK_ERRORS: [&str; 10] = [
     "tls handshake timeout",
 ];
 
-const NETWORK_PROBLEM: &str = "Odysseus could not download the files it needs. Check your internet connection (and pause any VPN or ad blocker), then click Install again.";
-const DISK_FULL: &str = "There is not enough free disk space to install Odysseus. Free up some space, then click Install again.";
+const NETWORK_PROBLEM: &str = "Odysseus could not download the files it needs. Check your internet connection (and pause any VPN or ad blocker), then try again.";
+const DISK_FULL: &str =
+    "There is not enough free disk space for Odysseus. Free up some space, then try again.";
 
 pub(crate) fn explain_failure<'a>(
     lines: impl DoubleEndedIterator<Item = &'a str>,
