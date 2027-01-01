@@ -13,7 +13,8 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use crate::{
-    explain_failure, forward_lines, get_odysseus_dir, run_system_command, OutputTail, PORT,
+    backend_is_healthy, explain_failure, forward_lines, get_odysseus_dir, run_system_command,
+    OutputTail, PORT,
 };
 
 // Handle to the natively-spawned server process, so window close can stop it directly.
@@ -232,9 +233,15 @@ pub fn run_odysseus_native() -> Result<(), String> {
         .parse()
         .map_err(|e| format!("Invalid backend address: {e}"))?;
 
-    if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+    if backend_is_healthy() {
         println!("Odysseus is already running natively.");
         return Ok(());
+    }
+    if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+        return Err(format!(
+            "Another program is already using port {}. Quit it, then try again.",
+            *PORT
+        ));
     }
 
     let target_dir = get_odysseus_dir();
@@ -257,8 +264,7 @@ pub fn run_odysseus_native() -> Result<(), String> {
     let timeout = crate::BACKEND_STARTUP_TIMEOUT;
 
     loop {
-        // Try connecting to the local port every 1 second
-        if TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok() {
+        if backend_is_healthy() {
             println!("Odysseus server is up and responding!");
             break;
         }

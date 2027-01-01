@@ -15,7 +15,10 @@ mod platform;
 const BACKEND_STARTUP_TIMEOUT: Duration = Duration::from_secs(600);
 pub static PORT: LazyLock<String> = LazyLock::new(|| {
     dotenv::from_path(get_odysseus_dir().join(".env")).ok();
-    env::var("APP_PORT").unwrap_or_else(|_| "7000".to_string())
+    env::var("APP_PORT")
+        .ok()
+        .filter(|port| port.parse::<u16>().is_ok())
+        .unwrap_or_else(|| "7000".to_string())
 });
 
 // Git remote/branch the desktop app is cloned and updated from.
@@ -205,65 +208,43 @@ fn start_and_monitor_backend(app_handle: tauri::AppHandle, is_native: bool) {
         return;
     }
 
-    println!("Polling for localhost:{} to serve HTTP 200...", *PORT);
-    let addr: SocketAddr = format!("127.0.0.1:{}", *PORT).parse().unwrap();
+    println!("Waiting for Odysseus to answer on port {}...", *PORT);
     let deadline = Instant::now() + BACKEND_STARTUP_TIMEOUT;
-    let mut backend_ready = false;
 
-    while Instant::now() < deadline {
-        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-
-            let request = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-
-            if stream.write_all(request.as_bytes()).is_ok() {
-                let mut buffer = [0; 1024];
-
-                if let Ok(bytes_read) = stream.read(&mut buffer) {
-                    let response = String::from_utf8_lossy(&buffer[..bytes_read]);
-
-                    let first_line = response.lines().next().unwrap_or("Empty Response");
-                    println!("Pinged localhost:{}. Server replied: {}", *PORT, first_line);
-
-                    if first_line.starts_with("HTTP/1.1 20")
-                        || first_line.starts_with("HTTP/1.0 20")
-                        || first_line.starts_with("HTTP/1.1 30")
-                        || first_line.starts_with("HTTP/1.0 30")
-                    {
-                        println!("Server is fully booted and responsive! Navigating to live app...");
-
-                        if let Some(window) = app_handle.get_webview_window("main") {
-                            let _ = window.navigate(
-                                Url::parse(&format!("http://localhost:{}", *PORT)).unwrap(),
-                            );
-                        }
-
-                        backend_ready = true;
-                        break;
-                    }
-                } else {
-                    println!("TCP connected, but timed out waiting for the HTTP response.");
-                }
+    while !backend_is_healthy() {
+        if Instant::now() >= deadline {
+            println!(
+                "Odysseus did not become responsive within {:?}.",
+                BACKEND_STARTUP_TIMEOUT
+            );
+            if let Some(window) = app_handle.get_webview_window("main") {
+                let _ = window.navigate(status_url("error"));
             }
-        } else {
-            println!("Waiting for port {} to open...", *PORT);
+            return;
         }
-
         thread::sleep(Duration::from_millis(1000));
     }
 
-    if !backend_ready {
-        println!(
-            "Odysseus did not become responsive within {:?}.",
-            BACKEND_STARTUP_TIMEOUT
-        );
-        if let Some(window) = app_handle.get_webview_window("main") {
-            let _ = window.navigate(status_url("error"));
-        }
-        return;
+    println!("Server is fully booted and responsive! Navigating to live app...");
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.navigate(Url::parse(&format!("http://localhost:{}", *PORT)).unwrap());
     }
 
     check_for_update(app_handle);
+}
+
+pub(crate) fn backend_is_healthy() -> bool {
+    let addr: SocketAddr = format!("127.0.0.1:{}", *PORT).parse().unwrap();
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+
+    let request = "GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let mut response = String::new();
+    stream.write_all(request.as_bytes()).is_ok()
+        && stream.take(65536).read_to_string(&mut response).is_ok()
+        && response.contains(r#""status":"healthy""#)
 }
 
 // Compares the installed commit against the tip of the remote branch and, if
