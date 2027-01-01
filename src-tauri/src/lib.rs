@@ -14,6 +14,7 @@ mod native;
 mod platform;
 
 const BACKEND_STARTUP_TIMEOUT: Duration = Duration::from_secs(600);
+const FIRST_INSTALL_TIMEOUT: Duration = Duration::from_secs(1800);
 pub static PORT: LazyLock<String> = LazyLock::new(|| {
     dotenv::from_path(get_odysseus_dir().join(".env")).ok();
     env::var("APP_PORT")

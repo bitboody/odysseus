@@ -103,6 +103,8 @@ fn spawn_launcher(target_dir: &Path) -> Result<Child, String> {
     Command::new("powershell")
         .current_dir(target_dir)
         .args([
+            // A failed setup must exit, not wait for Enter in a console nobody sees.
+            "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
             "-File",
@@ -257,11 +259,14 @@ pub fn run_odysseus_native() -> Result<(), String> {
 
     // Actively wait for the server to spin up (handling first-run pip installs)
     println!("Waiting for Odysseus server to start up (this may take a minute on first run)...");
-    #[cfg(target_os = "macos")]
-    let mut start_time = std::time::Instant::now();
-    #[cfg(not(target_os = "macos"))]
     let start_time = std::time::Instant::now();
-    let timeout = crate::BACKEND_STARTUP_TIMEOUT;
+    // The launchers write this after their pip install; Linux installs before this wait.
+    let installed = target_dir.join("venv").join(".requirements_hash").exists();
+    let timeout = if installed || cfg!(target_os = "linux") {
+        crate::BACKEND_STARTUP_TIMEOUT
+    } else {
+        crate::FIRST_INSTALL_TIMEOUT
+    };
 
     loop {
         if backend_is_healthy() {
@@ -282,12 +287,6 @@ pub fn run_odysseus_native() -> Result<(), String> {
                 }
                 Ok(None) => {} // Process is still alive, keep waiting for uvicorn
             }
-        }
-
-        // start-macos.sh writes this after its brew and pip install; Linux installs before this wait.
-        #[cfg(target_os = "macos")]
-        if !target_dir.join("venv").join(".requirements_hash").exists() {
-            start_time = std::time::Instant::now();
         }
 
         if start_time.elapsed() > timeout {
